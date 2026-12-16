@@ -61,6 +61,7 @@ struct hc_client_info {
 	int cam_count;
 	bool in_use_elsewhere; /* ugyanezt a telefont egy másik forrás (kliens) már használja */
 	bool connected;        /* él a titkosított kapcsolat a telefonnal */
+	bool phone_busy;       /* a telefon most egy másik programnak (gépnek) közvetít */
 };
 
 struct hc_client_callbacks {

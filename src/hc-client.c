@@ -72,6 +72,7 @@ struct hc_client {
 	/* készenlét: senki nem nézi a képet, a telefon ne közvetítsen (hc_client_set_idle) */
 	volatile long idle;
 	volatile long connected; /* titkosított kapcsolat él a telefonnal */
+	volatile long phone_busy; /* a telefon egy másik programnak (gépnek) közvetít: „busy” / „taken” BYE */
 	/* a kirajzoláshoz (a telefon által jelentett tényleges érték) */
 	volatile long r_rot;
 	volatile long r_flip_h;
@@ -593,6 +594,7 @@ static void apply_thermal(hc_client *c, const json_t *d)
 
 static void handle_hello(hc_client *c, const json_t *d)
 {
+	hc_atomic_set(&c->phone_busy, 0); /* a telefon elfogadta a kapcsolatot */
 	char pname[64], papp[48];
 	hc_clean_str(pname, sizeof(pname), j_str(d, "name"));
 	hc_clean_str(papp, sizeof(papp), j_str(d, "app"));
@@ -725,7 +727,18 @@ static bool handle_message(hc_client *c, struct hc_conn *conn, uint8_t type, uin
 			char msg[128], code[32];
 			hc_clean_str(msg, sizeof(msg), j_str(d, "message"));
 			hc_clean_str(code, sizeof(code), j_str(d, "code"));
-			hc_log(HC_LOG_WARNING, "A telefon bontotta a kapcsolatot: %s (%s)", msg, code);
+			if (strcmp(code, "busy") == 0 || strcmp(code, "taken") == 0) {
+				/* A telefon egy másik programnak közvetít (vagy az átvette tőlünk, mert pihentünk):
+				 * csendben újrapróbáljuk, a naplóba csak egyszer kerül. */
+				if (!hc_atomic_load(&c->phone_busy))
+					hc_log(HC_LOG_INFO,
+					       "%s: a telefont most egy másik program használja – amint felszabadul, "
+					       "újra csatlakozom",
+					       c->settings.name);
+				hc_atomic_set(&c->phone_busy, 1);
+			} else {
+				hc_log(HC_LOG_WARNING, "A telefon bontotta a kapcsolatot: %s (%s)", msg, code);
+			}
 			keep = false;
 		}
 		json_decref(d);
@@ -794,20 +807,23 @@ static int run_session(hc_client *c, const struct hc_client_settings *st, const 
 	struct hc_conn conn;
 	if (!hc_conn_open(&conn, c->id, ip, port, st->fp, &c->stop))
 		return conn.pin_failed ? -1 : 0;
-	hc_log(HC_LOG_INFO, "Titkosított kapcsolat: %s (%s:%u)", st->name, ip, port);
+	bool quiet = hc_atomic_load(&c->phone_busy) != 0; /* foglalt telefon: az újrapróbálások ne töltsék a naplót */
+	hc_log(quiet ? HC_LOG_DEBUG : HC_LOG_INFO, "Titkosított kapcsolat: %s (%s:%u)", st->name, ip, port);
 	hc_atomic_set(&c->connected, 1);
 	c->last_dropped = 0;
 	c->congestion_warned = false;
 
+	bool idle_sent = hc_atomic_load(&c->idle) != 0;
 	json_t *hello = json_object();
 	json_object_set_new(hello, "pv", json_integer(HC_PROTOCOL_VERSION));
 	json_object_set_new(hello, "app", json_string(c->app));
+	/* Pihenő (készenléti) gép nem veheti át a telefont egy másik géptől (PROTOKOLL.md, átadás). */
+	json_object_set_new(hello, "pause", json_boolean(idle_sent));
 	send_json(&conn, HC_MSG_HELLO, hello);
 	json_decref(hello);
-	bool idle_sent = hc_atomic_load(&c->idle) != 0;
 	send_config(&conn, st, idle_sent);
 	if (idle_sent)
-		hc_log(HC_LOG_INFO, "Készenlét: a képet most senki nem nézi, a telefon nem közvetít");
+		hc_log(quiet ? HC_LOG_DEBUG : HC_LOG_INFO, "Készenlét: a képet most senki nem nézi, a telefon nem közvetít");
 
 	uint64_t last_rx = hc_time_ns(), last_ping = 0;
 	while (!c->stop) {
@@ -869,7 +885,7 @@ static int run_session(hc_client *c, const struct hc_client_settings *st, const 
 	hc_mutex_lock(&c->mutex);
 	c->thermal_text[0] = '\0';
 	hc_mutex_unlock(&c->mutex);
-	hc_log(HC_LOG_INFO, "Kapcsolat lezárva: %s", st->name);
+	hc_log(hc_atomic_load(&c->phone_busy) ? HC_LOG_DEBUG : HC_LOG_INFO, "Kapcsolat lezárva: %s", st->name);
 	return 1;
 }
 
@@ -995,8 +1011,13 @@ static void *connection_thread(void *param)
 					backoff_ms = 1000;
 			}
 		}
+		if (!connected)
+			hc_atomic_set(&c->phone_busy, 0); /* nem is értük el: nem „foglalt”, hanem nincs kapcsolat */
 		if (!n || (n == 1 && first_is_last_good && !connected))
 			hc_mdns_refresh();
+		/* Foglalt telefon: 4 mp-enként újra (hamar átvesszük, ha a másik program elengedi vagy pihen). */
+		if (hc_atomic_load(&c->phone_busy) && backoff_ms > 4000)
+			backoff_ms = 4000;
 		wait_ms(c, backoff_ms);
 		backoff_ms = backoff_ms >= 8000 ? 10000 : backoff_ms * 2;
 	}
@@ -1127,6 +1148,7 @@ void hc_client_get_info(hc_client *c, struct hc_client_info *out)
 	out->in_use_elsewhere = c->in_use_elsewhere;
 	hc_mutex_unlock(&c->mutex);
 	out->connected = hc_atomic_load(&c->connected) != 0;
+	out->phone_busy = hc_atomic_load(&c->phone_busy) != 0;
 }
 
 void hc_client_render_view(hc_client *c, long *rot, bool *flip_h, bool *flip_v)

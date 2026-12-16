@@ -30,7 +30,7 @@
 /* ------------------------------------------------------------------ naplógyűjtés */
 
 static hc_mutex log_mx;
-static char log_buf[65536];
+static char log_buf[262144];
 static size_t log_len;
 
 static void capture_log(int level, const char *msg)
@@ -55,6 +55,16 @@ static bool log_has(const char *s)
 	bool r = strstr(log_buf, s) != NULL;
 	hc_mutex_unlock(&log_mx);
 	return r;
+}
+
+static int log_count(const char *s)
+{
+	int n = 0;
+	hc_mutex_lock(&log_mx);
+	for (const char *p = log_buf; (p = strstr(p, s)) != NULL; p += strlen(s))
+		n++;
+	hc_mutex_unlock(&log_mx);
+	return n;
 }
 
 static bool wait_log(const char *s, int ms)
@@ -902,8 +912,12 @@ static void scenario_idle(struct hc_identity *pc, struct phone *ph)
 	CHECK(phone_accept(ph, &t, 5000) == 0);
 	static uint8_t buf[65537];
 	uint32_t len = 0;
-	CHECK(p_read_type(&t, HC_MSG_CONFIG, buf, &len));
+	CHECK(p_read_type(&t, HC_MSG_HELLO, buf, &len));
 	json_t *j = json_loads((const char *)buf, 0, NULL);
+	CHECK(j && json_is_true(json_object_get(j, "pause"))); /* pihenő gép: nem veheti át a telefont */
+	json_decref(j);
+	CHECK(p_read_type(&t, HC_MSG_CONFIG, buf, &len));
+	j = json_loads((const char *)buf, 0, NULL);
 	CHECK(j && json_is_true(json_object_get(j, "pause")));
 	json_decref(j);
 	CHECK(wait_log("Készenlét: a képet most senki nem nézi, a telefon nem közvetít", 3000));
@@ -926,6 +940,63 @@ static void scenario_idle(struct hc_identity *pc, struct phone *ph)
 	CHECK(wait_log("Kapcsolat lezárva: Keszenlet telefon", 5000));
 	hc_client_get_info(c, &info);
 	CHECK(!info.connected);
+	hc_client_destroy(c);
+	hc_mutex_destroy(&h.mx);
+}
+
+/* ------------------------------------------------------------------ 11. a telefon foglalt (más programnak közvetít) */
+
+static void scenario_phone_busy(struct hc_identity *pc, struct phone *ph)
+{
+	struct host h;
+	memset(&h, 0, sizeof(h));
+	hc_mutex_init(&h.mx);
+	phone_drain(ph);
+	hc_client *c = make_client(pc, &h, false);
+	struct hc_client_settings st;
+	base_settings(&st, ph->port);
+	st.paired = true;
+	memcpy(st.fp, ph->id.fingerprint, 32);
+	snprintf(st.name, sizeof(st.name), "Foglalt telefon");
+	hc_client_update(c, &st);
+	static const char *busy_log = "Foglalt telefon: a telefont most egy másik program használja";
+	static uint8_t buf[65537];
+	uint32_t len = 0;
+
+	/* kétszer egymás után „foglalt”: a napló csak egyszer szól, az állapot jelzi */
+	for (int i = 0; i < 2; i++) {
+		struct ptls t;
+		CHECK(phone_accept(ph, &t, 8000) == 0);
+		CHECK(p_read_type(&t, HC_MSG_HELLO, buf, &len));
+		CHECK(p_send_json(&t, HC_MSG_BYE, "{\"code\":\"busy\",\"message\":\"foglalt\"}"));
+		CHECK(wait_log(busy_log, 3000));
+		for (int w = 0; w < 3000; w += 20) {
+			struct hc_client_info info;
+			hc_client_get_info(c, &info);
+			if (info.phone_busy)
+				break;
+			hc_sleep_ms(20);
+		}
+		ptls_close(&t);
+	}
+	CHECK(log_count(busy_log) == 1);
+	struct hc_client_info info;
+	hc_client_get_info(c, &info);
+	CHECK(info.phone_busy);
+
+	/* felszabadult: a telefon elfogadja (HELLO) – már nem foglalt */
+	struct ptls t;
+	CHECK(phone_accept(ph, &t, 8000) == 0);
+	CHECK(p_read_type(&t, HC_MSG_HELLO, buf, &len));
+	CHECK(p_send_json(&t, HC_MSG_HELLO, "{\"pv\":1,\"name\":\"Foglalt telefon\",\"app\":\"0.3\"}"));
+	bool freed = false;
+	for (int w = 0; w < 3000 && !freed; w += 20) {
+		hc_client_get_info(c, &info);
+		freed = !info.phone_busy && info.connected;
+		hc_sleep_ms(20);
+	}
+	CHECK(freed);
+	ptls_close(&t);
 	hc_client_destroy(c);
 	hc_mutex_destroy(&h.mx);
 }
@@ -971,6 +1042,8 @@ int main(void)
 	scenario_connect_right_after_pairing(&pc, &ph);
 	printf("10. készenlét...\n");
 	scenario_idle(&pc, &ph);
+	printf("11. a telefon foglalt (más program)...\n");
+	scenario_phone_busy(&pc, &ph);
 
 	close(ph.lsock);
 	hc_identity_free(&ph.id);
