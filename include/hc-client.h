@@ -45,6 +45,27 @@ struct hc_view {
 	int light_level; /* 0 = legerősebb */
 };
 
+/* Képbeállítások (telefon-app 0.6+). A telefon a gazda és ő tárolja őket; a gép csak változtatást kér.
+ * ev10: expozíciókorrekció EV tizedekben (pl. 7 = +0,7 EV). Használat előtt memset 0. */
+struct hc_image {
+	int ev10;
+	bool ae_lock;
+	bool awb_lock;
+	bool focus_lock;
+	bool stabilization;
+};
+
+/* Mit tud a telefon épp kiválasztott kamerája. known = false: régi telefon-app, vagy még nem jött adat. */
+struct hc_image_caps {
+	bool known;
+	int ev_min10, ev_max10; /* 0..0: az expozíció nem állítható */
+	int ev_step100;         /* egy lépés EV-ben, századokban (pl. 33 = 1/3 EV) */
+	bool ae_lock;
+	bool awb_lock;
+	bool focus_lock;
+	bool stabilization;
+};
+
 struct hc_cam {
 	char id[16];
 	char label[96];
@@ -97,6 +118,10 @@ void hc_client_set_view(hc_client *c, const struct hc_view *v);
 /* Készenlét: senki nem nézi a képet (pl. egy app sem használja a virtuális kamerát), a telefon kamerája és
  * enkódere álljon le; a kapcsolat megmarad, false-ra ~1 mp alatt indul újra a kép. Régi telefon-app nem ismeri. */
 void hc_client_set_idle(hc_client *c, bool idle);
+/* Képbeállítás kérése a telefontól (a felhasználó a gépen állította). Régi telefon-app figyelmen kívül hagyja. */
+void hc_client_set_image(hc_client *c, const struct hc_image *img);
+/* A telefon által utoljára jelentett képbeállítás és a kamera képességei (bármelyik lehet NULL). */
+void hc_client_get_image(hc_client *c, struct hc_image *img, struct hc_image_caps *caps);
 /* Párosítás indítása (QR-kód 5 percre). */
 void hc_client_request_pairing(hc_client *c);
 

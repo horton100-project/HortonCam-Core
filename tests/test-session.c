@@ -561,6 +561,36 @@ static void scenario_session(struct hc_identity *pc, struct phone *ph, struct ho
 	CHECK(j && strcmp(json_string_value(json_object_get(j, "camera")), "0") == 0);
 	json_decref(j);
 
+	/* képbeállítások: régi app nem küldi (ismeretlen); az új jelenti, a tartományon kívüli értéket levágjuk */
+	struct hc_image im;
+	struct hc_image_caps cp;
+	hc_client_get_image(c, &im, &cp);
+	CHECK(!cp.known && im.ev10 == 0 && !im.ae_lock);
+	CHECK(p_send_json(&t, HC_MSG_STATUS,
+			  "{\"image\":{\"ev10\":99,\"aeLock\":true,\"awbLock\":false,\"focusLock\":true,\"stab\":false,"
+			  "\"caps\":{\"evMin10\":-20,\"evMax10\":77,\"evStep100\":33,\"aeLock\":true,\"awbLock\":true,"
+			  "\"focusLock\":true,\"stab\":false}}}"));
+	CHECK(wait_log("Kép a telefonról: expozíció +4.0 EV, zár: expozíció igen, fehéregyensúly nem, fókusz igen", 5000));
+	hc_client_get_image(c, &im, &cp);
+	CHECK(cp.known && cp.ev_min10 == -20 && cp.ev_max10 == 40 && cp.ev_step100 == 33);
+	CHECK(cp.ae_lock && cp.awb_lock && cp.focus_lock && !cp.stabilization);
+	CHECK(im.ev10 == 40 && im.ae_lock && !im.awb_lock && im.focus_lock && !im.stabilization);
+
+	/* a gépen állítják: CONTROL {"image":…} megy a telefonnak */
+	struct hc_image ni;
+	memset(&ni, 0, sizeof(ni));
+	ni.ev10 = -7;
+	ni.awb_lock = true;
+	hc_client_set_image(c, &ni);
+	CHECK(p_read_type(&t, HC_MSG_CONTROL, buf, &len));
+	j = json_loads((const char *)buf, 0, NULL);
+	json_t *ji = j ? json_object_get(j, "image") : NULL;
+	CHECK(ji && json_integer_value(json_object_get(ji, "ev10")) == -7);
+	CHECK(ji && json_is_true(json_object_get(ji, "awbLock")) && json_is_false(json_object_get(ji, "aeLock")));
+	CHECK(ji && json_is_false(json_object_get(ji, "focusLock")) && json_is_false(json_object_get(ji, "stab")));
+	CHECK(j && json_object_get(j, "view") == NULL); /* a képirányt nem küldjük újra */
+	json_decref(j);
+
 	/* hővédelmi szünet: a kép törlődik */
 	int clears_before = h->clears;
 	CHECK(p_send_json(&t, HC_MSG_STATUS, "{\"thermalStep\":3,\"thermal\":5}"));

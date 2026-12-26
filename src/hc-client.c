@@ -78,6 +78,12 @@ struct hc_client {
 	volatile long r_flip_h;
 	volatile long r_flip_v;
 
+	/* képbeállítások: amit a telefon jelentett, és amit a gépen kértek (mutex védi) */
+	struct hc_image ph_image;
+	struct hc_image_caps image_caps;
+	struct hc_image req_image;
+	bool image_dirty;
+
 	/* fény: amit a telefon jelentett (mutex védi) */
 	int light_max;
 	char light_kind[16];
@@ -509,6 +515,61 @@ static void send_view(struct hc_conn *conn, const struct hc_view *v)
 	json_decref(d);
 }
 
+static void send_image(struct hc_conn *conn, const struct hc_image *im)
+{
+	json_t *d = json_object();
+	json_t *o = json_object();
+	json_object_set_new(o, "ev10", json_integer(im->ev10));
+	json_object_set_new(o, "aeLock", json_boolean(im->ae_lock));
+	json_object_set_new(o, "awbLock", json_boolean(im->awb_lock));
+	json_object_set_new(o, "focusLock", json_boolean(im->focus_lock));
+	json_object_set_new(o, "stab", json_boolean(im->stabilization));
+	json_object_set_new(d, "image", o);
+	send_json(conn, HC_MSG_CONTROL, d);
+	json_decref(d);
+}
+
+static int clamp_i(long long v, int lo, int hi)
+{
+	return v < lo ? lo : (v > hi ? hi : (int)v);
+}
+
+/* A telefon jelentette a képbeállításokat és a kamera képességeit (0.6+ app; régebbi nem küldi). */
+static void apply_phone_image(hc_client *c, const json_t *o)
+{
+	struct hc_image im;
+	memset(&im, 0, sizeof(im));
+	im.ev10 = clamp_i(j_int(o, "ev10"), -40, 40);
+	im.ae_lock = j_bool(o, "aeLock");
+	im.awb_lock = j_bool(o, "awbLock");
+	im.focus_lock = j_bool(o, "focusLock");
+	im.stabilization = j_bool(o, "stab");
+	struct hc_image_caps cp;
+	memset(&cp, 0, sizeof(cp));
+	const json_t *caps = json_object_get(o, "caps");
+	if (json_is_object(caps)) {
+		cp.known = true;
+		cp.ev_min10 = clamp_i(j_int(caps, "evMin10"), -40, 0);
+		cp.ev_max10 = clamp_i(j_int(caps, "evMax10"), 0, 40);
+		cp.ev_step100 = clamp_i(j_int(caps, "evStep100"), 0, 400);
+		if (cp.ev_step100 == 0)
+			cp.ev_min10 = cp.ev_max10 = 0;
+		cp.ae_lock = j_bool(caps, "aeLock");
+		cp.awb_lock = j_bool(caps, "awbLock");
+		cp.focus_lock = j_bool(caps, "focusLock");
+		cp.stabilization = j_bool(caps, "stab");
+	}
+	hc_mutex_lock(&c->mutex);
+	bool changed = memcmp(&im, &c->ph_image, sizeof(im)) != 0;
+	c->ph_image = im;
+	c->image_caps = cp;
+	hc_mutex_unlock(&c->mutex);
+	if (changed)
+		hc_log(HC_LOG_INFO, "Kép a telefonról: expozíció %+.1f EV, zár: expozíció %s, fehéregyensúly %s, fókusz %s, stabilizálás %s",
+		       im.ev10 / 10.0, im.ae_lock ? "igen" : "nem", im.awb_lock ? "igen" : "nem",
+		       im.focus_lock ? "igen" : "nem", im.stabilization ? "be" : "ki");
+}
+
 /* A telefon jelentette a képirányt: ezt rajzoljuk, és a gazdaprogram beállításait is ehhez igazítjuk. */
 static void apply_phone_view(hc_client *c, const json_t *view)
 {
@@ -599,6 +660,12 @@ static void handle_hello(hc_client *c, const json_t *d)
 	hc_clean_str(pname, sizeof(pname), j_str(d, "name"));
 	hc_clean_str(papp, sizeof(papp), j_str(d, "app"));
 	hc_log(HC_LOG_INFO, "Telefon: %s (app %s, protokoll %lld)", pname, papp, j_int(d, "pv"));
+	/* Új kapcsolat: a képbeállításokat a telefon az első állapotüzenetben jelenti (régi app soha). */
+	hc_mutex_lock(&c->mutex);
+	memset(&c->ph_image, 0, sizeof(c->ph_image));
+	memset(&c->image_caps, 0, sizeof(c->image_caps));
+	c->image_dirty = false;
+	hc_mutex_unlock(&c->mutex);
 	const json_t *arr = json_object_get(d, "cameras");
 	if (!json_is_array(arr))
 		return;
@@ -683,6 +750,9 @@ static void handle_status(hc_client *c, const json_t *d)
 	const json_t *view = json_object_get(d, "view");
 	if (json_is_object(view))
 		apply_phone_view(c, view);
+	const json_t *image = json_object_get(d, "image");
+	if (json_is_object(image))
+		apply_phone_image(c, image);
 	apply_thermal(c, d);
 	uint64_t now = hc_time_ns();
 	if (j_has_num(d, "fps") && now - c->last_stats_ns >= 10000000000ULL) {
@@ -850,6 +920,18 @@ static int run_session(hc_client *c, const struct hc_client_settings *st, const 
 		pv = c->cfg_view;
 		c->view_dirty = false;
 		hc_mutex_unlock(&c->mutex);
+		struct hc_image pim;
+		hc_mutex_lock(&c->mutex);
+		bool push_img = c->image_dirty;
+		pim = c->req_image;
+		c->image_dirty = false;
+		hc_mutex_unlock(&c->mutex);
+		if (push_img) {
+			send_image(&conn, &pim);
+			hc_log(HC_LOG_INFO, "Kép a gépről: expozíció %+.1f EV, zár: expozíció %s, fehéregyensúly %s, fókusz %s, stabilizálás %s",
+			       pim.ev10 / 10.0, pim.ae_lock ? "igen" : "nem", pim.awb_lock ? "igen" : "nem",
+			       pim.focus_lock ? "igen" : "nem", pim.stabilization ? "be" : "ki");
+		}
 		if (push) {
 			send_view(&conn, &pv);
 			hc_log(HC_LOG_INFO, "Beállítás a gépről: kamera %s, képirány %d, tükrözés %s/%s, fény %s",
@@ -1105,6 +1187,26 @@ void hc_client_set_view(hc_client *c, const struct hc_view *v)
 		c->cfg_view = *v;
 		c->view_dirty = true;
 	}
+	hc_mutex_unlock(&c->mutex);
+}
+
+void hc_client_set_image(hc_client *c, const struct hc_image *img)
+{
+	struct hc_image im = *img;
+	im.ev10 = clamp_i(im.ev10, -40, 40);
+	hc_mutex_lock(&c->mutex);
+	c->req_image = im;
+	c->image_dirty = true;
+	hc_mutex_unlock(&c->mutex);
+}
+
+void hc_client_get_image(hc_client *c, struct hc_image *img, struct hc_image_caps *caps)
+{
+	hc_mutex_lock(&c->mutex);
+	if (img)
+		*img = c->ph_image;
+	if (caps)
+		*caps = c->image_caps;
 	hc_mutex_unlock(&c->mutex);
 }
 
