@@ -9,6 +9,7 @@
 #include <libavutil/hwcontext.h>
 #include <libavutil/pixdesc.h>
 #include <stdlib.h>
+#include <string.h>
 
 #if defined(_WIN32)
 #define HC_HW_TYPE AV_HWDEVICE_TYPE_D3D11VA
@@ -205,4 +206,118 @@ bool hc_decoder_decode(hc_decoder *d, const uint8_t *data, size_t size, int64_t 
 		av_frame_unref(d->frame);
 	}
 	return true;
+}
+
+/* ------------------------------------------------------------------ hang (AAC) */
+
+struct hc_adecoder {
+	AVCodecContext *ctx;
+	AVPacket *pkt;
+	AVFrame *frame;
+	float *mix[HC_AUDIO_MAX_CHANNELS]; /* nem planar float bemenethez (ritka) */
+	size_t mix_cap;
+};
+
+hc_adecoder *hc_adecoder_create(const uint8_t *asc, size_t asc_len)
+{
+	if (!asc || asc_len < 2 || asc_len > 64)
+		return NULL;
+	const AVCodec *codec = avcodec_find_decoder(AV_CODEC_ID_AAC);
+	if (!codec) {
+		hc_log(HC_LOG_ERROR, "Nincs AAC dekóder az FFmpegben");
+		return NULL;
+	}
+	hc_adecoder *d = calloc(1, sizeof(*d));
+	if (!d)
+		return NULL;
+	d->ctx = avcodec_alloc_context3(codec);
+	d->pkt = av_packet_alloc();
+	d->frame = av_frame_alloc();
+	if (!d->ctx || !d->pkt || !d->frame)
+		goto fail;
+	d->ctx->extradata = av_mallocz(asc_len + AV_INPUT_BUFFER_PADDING_SIZE);
+	if (!d->ctx->extradata)
+		goto fail;
+	memcpy(d->ctx->extradata, asc, asc_len);
+	d->ctx->extradata_size = (int)asc_len;
+	if (avcodec_open2(d->ctx, codec, NULL) < 0) {
+		hc_log(HC_LOG_WARNING, "Az AAC dekóder nem fogadta el a telefon hangbeállítását");
+		goto fail;
+	}
+	return d;
+fail:
+	hc_adecoder_destroy(d);
+	return NULL;
+}
+
+void hc_adecoder_destroy(hc_adecoder *d)
+{
+	if (!d)
+		return;
+	avcodec_free_context(&d->ctx);
+	av_packet_free(&d->pkt);
+	av_frame_free(&d->frame);
+	for (int i = 0; i < HC_AUDIO_MAX_CHANNELS; i++)
+		free(d->mix[i]);
+	free(d);
+}
+
+static bool ensure_mix(hc_adecoder *d, size_t n)
+{
+	if (n <= d->mix_cap)
+		return true;
+	for (int i = 0; i < HC_AUDIO_MAX_CHANNELS; i++) {
+		float *p = realloc(d->mix[i], n * sizeof(float));
+		if (!p)
+			return false;
+		d->mix[i] = p;
+	}
+	d->mix_cap = n;
+	return true;
+}
+
+bool hc_adecoder_decode(hc_adecoder *d, const uint8_t *data, size_t size, int64_t pts_us, hc_audio_cb cb, void *cb_ctx)
+{
+	if (!d || !data || size == 0 || size > 8192)
+		return false;
+	d->pkt->data = (uint8_t *)data;
+	d->pkt->size = (int)size;
+	d->pkt->pts = pts_us;
+	int r = avcodec_send_packet(d->ctx, d->pkt);
+	d->pkt->data = NULL;
+	d->pkt->size = 0;
+	if (r < 0 && r != AVERROR(EAGAIN))
+		return false;
+	while ((r = avcodec_receive_frame(d->ctx, d->frame)) == 0) {
+		AVFrame *f = d->frame;
+		int ch = f->ch_layout.nb_channels;
+		if (ch < 1 || f->nb_samples <= 0 || f->sample_rate <= 0) {
+			av_frame_unref(f);
+			continue;
+		}
+		struct hc_audio a;
+		memset(&a, 0, sizeof(a));
+		a.frames = (uint32_t)f->nb_samples;
+		a.rate = (uint32_t)f->sample_rate;
+		a.channels = ch > HC_AUDIO_MAX_CHANNELS ? HC_AUDIO_MAX_CHANNELS : (uint32_t)ch;
+		a.pts_us = pts_us;
+		bool ok = true;
+		if (f->format == AV_SAMPLE_FMT_FLTP) {
+			for (uint32_t c = 0; c < a.channels; c++)
+				a.data[c] = (const float *)f->extended_data[c];
+		} else if (f->format == AV_SAMPLE_FMT_FLT && ensure_mix(d, (size_t)f->nb_samples)) {
+			const float *src = (const float *)f->data[0];
+			for (int i = 0; i < f->nb_samples; i++)
+				for (uint32_t c = 0; c < a.channels; c++)
+					d->mix[c][i] = src[(size_t)i * ch + c];
+			for (uint32_t c = 0; c < a.channels; c++)
+				a.data[c] = d->mix[c];
+		} else {
+			ok = false; /* váratlan mintaformátum: kihagyjuk */
+		}
+		if (ok && cb)
+			cb(cb_ctx, &a);
+		av_frame_unref(f);
+	}
+	return r == AVERROR(EAGAIN) || r == AVERROR_EOF;
 }

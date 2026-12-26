@@ -48,3 +48,26 @@ bool hc_decoder_decode(hc_decoder *d, const uint8_t *data, size_t size, int64_t 
 	(void)frames_out;
 	return false;
 }
+
+hc_adecoder *hc_adecoder_create(const uint8_t *asc, size_t asc_len)
+{
+	(void)asc;
+	(void)asc_len;
+	return NULL;
+}
+
+void hc_adecoder_destroy(hc_adecoder *d)
+{
+	(void)d;
+}
+
+bool hc_adecoder_decode(hc_adecoder *d, const uint8_t *data, size_t size, int64_t pts_us, hc_audio_cb cb, void *cb_ctx)
+{
+	(void)d;
+	(void)data;
+	(void)size;
+	(void)pts_us;
+	(void)cb;
+	(void)cb_ctx;
+	return false;
+}

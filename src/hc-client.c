@@ -14,6 +14,7 @@
 #include "hc-util.h"
 
 #include <jansson.h>
+#include <math.h>
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
@@ -77,6 +78,13 @@ struct hc_client {
 	volatile long r_rot;
 	volatile long r_flip_h;
 	volatile long r_flip_v;
+
+	/* hang (csak a kapcsolat szála használja) */
+	hc_adecoder *adec;
+	bool audio_logged;
+	bool settings_audio; /* a mostani kapcsolatban kértük-e a hangot */
+	uint64_t audio_blocks;  /* hibakereséshez: dekódolt hangblokkok és a legnagyobb jelszint az utolsó napló óta */
+	float audio_peak;
 
 	/* képbeállítások: amit a telefon jelentett, és amit a gépen kértek (mutex védi) */
 	struct hc_image ph_image;
@@ -294,6 +302,9 @@ static void send_config(struct hc_conn *conn, const struct hc_client_settings *s
 	json_object_set_new(d, "fps", json_integer(st->fps));
 	json_object_set_new(d, "codec", json_string(st->codec));
 	json_object_set_new(d, "bitrate", json_integer((json_int_t)st->bitrate_mbps * 1000000));
+	/* Hang kérése: a régi telefon-app nem ismeri; az új csak akkor küld, ha a telefonon is be van kapcsolva. */
+	if (st->audio)
+		json_object_set_new(d, "audio", json_true());
 	send_json(conn, HC_MSG_CONFIG, d);
 	json_decref(d);
 }
@@ -666,6 +677,9 @@ static void handle_hello(hc_client *c, const json_t *d)
 	memset(&c->image_caps, 0, sizeof(c->image_caps));
 	c->image_dirty = false;
 	hc_mutex_unlock(&c->mutex);
+	hc_adecoder_destroy(c->adec); /* a hangbeállítást a telefon újra elküldi */
+	c->adec = NULL;
+	c->audio_logged = false;
 	const json_t *arr = json_object_get(d, "cameras");
 	if (!json_is_array(arr))
 		return;
@@ -762,8 +776,29 @@ static void handle_status(hc_client *c, const json_t *d)
 		       j_int(d, "fps"), j_int(d, "kbps"), j_int(d, "dropped"), j_int(d, "battery"),
 		       j_bool(d, "charging") ? " (töltés)" : "", j_dbl(d, "tempC"), j_int(d, "thermal"),
 		       (unsigned long long)c->frames_decoded, c->rtt_ms);
+		if (c->adec) {
+			/* hang: blokkok száma és csúcsszint (dBFS) – ha 0 blokk vagy -90 dB körül van, nem jön hang a mikrofonból */
+			double db = c->audio_peak > 0.00003f ? 20.0 * log10((double)c->audio_peak) : -90.0;
+			hc_log(HC_LOG_INFO, "Hang: %llu blokk az utolsó napló óta, csúcs %.0f dBFS",
+			       (unsigned long long)c->audio_blocks, db);
+			c->audio_blocks = 0;
+			c->audio_peak = 0.0f;
+		}
 		c->last_stats_ns = now;
 	}
+}
+
+static void on_audio(void *ctx, const struct hc_audio *a)
+{
+	hc_client *c = ctx;
+	c->audio_blocks++;
+	for (uint32_t i = 0; i < a->frames; i++) {
+		float v = a->data[0][i] < 0 ? -a->data[0][i] : a->data[0][i];
+		if (v > c->audio_peak)
+			c->audio_peak = v;
+	}
+	if (c->cb.audio)
+		c->cb.audio(c->cb.ctx, a);
 }
 
 static void on_frame(void *ctx, const struct hc_frame *f)
@@ -858,6 +893,27 @@ static bool handle_message(hc_client *c, struct hc_conn *conn, uint8_t type, uin
 		return true;
 	}
 
+	case HC_MSG_AUDIO_CONFIG:
+		hc_adecoder_destroy(c->adec);
+		c->adec = NULL;
+		if (!c->settings_audio)
+			return true; /* nem kértük: figyelmen kívül */
+		c->adec = hc_adecoder_create(p, len);
+		if (c->adec && !c->audio_logged) {
+			hc_log(HC_LOG_INFO, "Hang a telefonról: AAC");
+			c->audio_logged = true;
+		}
+		return true;
+
+	case HC_MSG_AUDIO_FRAME: {
+		if (len < 9 || !c->adec)
+			return true;
+		int64_t pts = (int64_t)hc_be64(p);
+		if (!hc_adecoder_decode(c->adec, p + 8, len - 8, pts, on_audio, c))
+			hc_log(HC_LOG_DEBUG, "Hang: hibás AAC keret, kihagyva");
+		return true;
+	}
+
 	case HC_MSG_PONG:
 		if (len == 8) {
 			uint64_t sent = hc_be64(p), now = hc_time_ns();
@@ -880,6 +936,7 @@ static int run_session(hc_client *c, const struct hc_client_settings *st, const 
 	bool quiet = hc_atomic_load(&c->phone_busy) != 0; /* foglalt telefon: az újrapróbálások ne töltsék a naplót */
 	hc_log(quiet ? HC_LOG_DEBUG : HC_LOG_INFO, "Titkosított kapcsolat: %s (%s:%u)", st->name, ip, port);
 	hc_atomic_set(&c->connected, 1);
+	c->settings_audio = st->audio;
 	c->last_dropped = 0;
 	c->congestion_warned = false;
 
@@ -1161,6 +1218,7 @@ void hc_client_destroy(hc_client *c)
 	hc_mutex_unlock(&c->life_mx);
 	release_phone(c);
 	hc_decoder_destroy(c->dec);
+	hc_adecoder_destroy(c->adec);
 	free(c->rx);
 	free(c->pkt);
 	free(c->codec_config);

@@ -47,6 +47,29 @@ void hc_decoder_set_limit(hc_decoder *d, int width, int height);
 bool hc_decoder_decode(hc_decoder *d, const uint8_t *data, size_t size, int64_t pts_us, hc_frame_cb cb, void *cb_ctx,
 		       uint64_t *frames_out);
 
+/* ------------------------------------------------------------------ hang (AAC) */
+
+#define HC_AUDIO_MAX_CHANNELS 2
+
+/* Dekódolt hangblokk: float, csatornánként külön tömb (planar); csak a visszahívás idejére érvényes. */
+struct hc_audio {
+	const float *data[HC_AUDIO_MAX_CHANNELS];
+	uint32_t frames;   /* minták száma csatornánként */
+	uint32_t rate;     /* Hz */
+	uint32_t channels; /* 1 vagy 2 */
+	int64_t pts_us;    /* a telefon időbélyege */
+};
+
+typedef void (*hc_audio_cb)(void *ctx, const struct hc_audio *a);
+
+typedef struct hc_adecoder hc_adecoder;
+
+/* AAC dekóder az AudioSpecificConfig alapján (asc_len 2–64 bájt). NULL: hibás konfiguráció vagy nincs dekóder. */
+hc_adecoder *hc_adecoder_create(const uint8_t *asc, size_t asc_len);
+void hc_adecoder_destroy(hc_adecoder *d);
+/* Egy nyers AAC keret dekódolása; a kész hangot a visszahívás kapja. false: dekódolási hiba. */
+bool hc_adecoder_decode(hc_adecoder *d, const uint8_t *data, size_t size, int64_t pts_us, hc_audio_cb cb, void *cb_ctx);
+
 #ifdef __cplusplus
 }
 #endif

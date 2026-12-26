@@ -32,6 +32,7 @@ struct hc_client_settings {
 	uint16_t manual_port;
 	int width, height, fps, bitrate_mbps; /* width = height = 0: a kamera legnagyobb mérete */
 	char codec[8];                         /* "h265" vagy "h264" */
+	bool audio;                            /* kérjük a telefon hangját (ha a telefonon be van kapcsolva) */
 };
 
 /* Képirány, kamera, fény: a telefon a gazda, a gazdaprogramban állított érték változtatási kérés.
@@ -101,6 +102,8 @@ struct hc_client_callbacks {
 	void (*view_from_phone)(void *ctx, const struct hc_view *v);
 	/* Fordítás kulcs alapján (pl. "HortonCam.Thermal2"); NULL esetén a kulcs látszik. */
 	const char *(*text)(void *ctx, const char *key);
+	/* Dekódolt hang (csak ha settings.audio és a telefonon be van kapcsolva). */
+	void (*audio)(void *ctx, const struct hc_audio *a);
 };
 
 typedef struct hc_client hc_client;

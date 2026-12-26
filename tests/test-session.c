@@ -26,6 +26,10 @@
 #include <psa/crypto.h>
 #include <sys/socket.h>
 #include <unistd.h>
+#ifdef HC_TEST_AUDIO
+#include <libavcodec/avcodec.h>
+#include <math.h>
+#endif
 
 /* ------------------------------------------------------------------ naplógyűjtés */
 
@@ -272,7 +276,26 @@ struct host {
 	char paired_name[64];
 	int views;
 	struct hc_view last_view;
+	int audio_blocks;
+	uint32_t audio_rate, audio_channels, audio_frames;
+	float audio_peak;
 };
+
+static void h_audio(void *ctx, const struct hc_audio *a)
+{
+	struct host *h = ctx;
+	hc_mutex_lock(&h->mx);
+	h->audio_blocks++;
+	h->audio_rate = a->rate;
+	h->audio_channels = a->channels;
+	h->audio_frames += a->frames;
+	for (uint32_t i = 0; i < a->frames; i++) {
+		float v = a->data[0][i] < 0 ? -a->data[0][i] : a->data[0][i];
+		if (v > h->audio_peak)
+			h->audio_peak = v;
+	}
+	hc_mutex_unlock(&h->mx);
+}
 
 static void h_qr_show(void *ctx, const char *url)
 {
@@ -326,7 +349,8 @@ static hc_client *make_client(struct hc_identity *pc, struct host *h, bool pair_
 					 .qr_hide = h_qr_hide,
 					 .clear = h_clear,
 					 .paired = h_paired,
-					 .view_from_phone = h_view};
+					 .view_from_phone = h_view,
+					 .audio = h_audio};
 	return hc_client_create(pc, "horton-cam-test 1", &cb, pair_request);
 }
 
@@ -1031,6 +1055,111 @@ static void scenario_phone_busy(struct hc_identity *pc, struct phone *ph)
 	hc_mutex_destroy(&h.mx);
 }
 
+/* ------------------------------------------------------------------ 12. hang (AAC) */
+
+#ifdef HC_TEST_AUDIO
+static void scenario_audio(struct hc_identity *pc, struct phone *ph, bool request)
+{
+	struct host h;
+	memset(&h, 0, sizeof(h));
+	hc_mutex_init(&h.mx);
+	phone_drain(ph);
+	hc_client *c = make_client(pc, &h, false);
+	struct hc_client_settings st;
+	base_settings(&st, ph->port);
+	st.paired = true;
+	st.audio = request;
+	memcpy(st.fp, ph->id.fingerprint, 32);
+	snprintf(st.name, sizeof(st.name), "Hang telefon");
+	hc_client_update(c, &st);
+
+	struct ptls t;
+	CHECK(phone_accept(ph, &t, 5000) == 0);
+	static uint8_t buf[65537];
+	uint32_t len = 0;
+	CHECK(p_read_type(&t, HC_MSG_CONFIG, buf, &len));
+	json_t *j = json_loads((const char *)buf, 0, NULL);
+	CHECK(j && (request ? json_is_true(json_object_get(j, "audio")) : json_object_get(j, "audio") == NULL));
+	json_decref(j);
+	CHECK(p_send_json(&t, HC_MSG_HELLO, "{\"pv\":1,\"name\":\"Hang\",\"app\":\"0.7\",\"cameras\":[]}"));
+
+	/* A telefon szerepében: valódi AAC-LC (48 kHz, mono) 440 Hz-es szinuszból, az FFmpeg kódolójával */
+	const AVCodec *enc = avcodec_find_encoder(AV_CODEC_ID_AAC);
+	CHECK(enc != NULL);
+	AVCodecContext *e = avcodec_alloc_context3(enc);
+	e->sample_rate = 48000;
+	e->sample_fmt = AV_SAMPLE_FMT_FLTP;
+	e->bit_rate = 128000;
+	av_channel_layout_default(&e->ch_layout, 1);
+	CHECK(avcodec_open2(e, enc, NULL) == 0);
+	CHECK(e->extradata_size >= 2);
+	/* hibás konfiguráció és hibás keret: nem bontja a kapcsolatot */
+	uint8_t bad[1] = {0};
+	CHECK(p_send_frame(&t, HC_MSG_AUDIO_CONFIG, bad, 1));
+	CHECK(p_send_frame(&t, HC_MSG_AUDIO_CONFIG, e->extradata, (uint32_t)e->extradata_size));
+	uint8_t junk[40] = {0, 0, 0, 0, 0, 0, 0, 1, 0xde, 0xad, 0xbe, 0xef};
+	CHECK(p_send_frame(&t, HC_MSG_AUDIO_FRAME, junk, sizeof(junk)));
+	AVFrame *fr = av_frame_alloc();
+	AVPacket *pk = av_packet_alloc();
+	fr->nb_samples = e->frame_size;
+	fr->format = e->sample_fmt;
+	av_channel_layout_copy(&fr->ch_layout, &e->ch_layout);
+	CHECK(av_frame_get_buffer(fr, 0) == 0);
+	int sent = 0;
+	for (int n = 0; n < 40; n++) {
+		CHECK(av_frame_make_writable(fr) == 0);
+		float *s = (float *)fr->data[0];
+		for (int i = 0; i < fr->nb_samples; i++)
+			s[i] = 0.5f * sinf(2.0f * 3.14159265f * 440.0f * (float)(n * fr->nb_samples + i) / 48000.0f);
+		fr->pts = (int64_t)n * fr->nb_samples;
+		CHECK(avcodec_send_frame(e, fr) == 0);
+		while (avcodec_receive_packet(e, pk) == 0) {
+			uint8_t msg[8 + 8192];
+			int64_t pts = (int64_t)sent * 21333;
+			for (int b = 0; b < 8; b++)
+				msg[b] = (uint8_t)((uint64_t)pts >> (56 - 8 * b));
+			CHECK(pk->size > 0 && pk->size <= 8192);
+			memcpy(msg + 8, pk->data, (size_t)pk->size);
+			CHECK(p_send_frame(&t, HC_MSG_AUDIO_FRAME, msg, (uint32_t)(8 + pk->size)));
+			sent++;
+			av_packet_unref(pk);
+		}
+	}
+	av_packet_free(&pk);
+	av_frame_free(&fr);
+	avcodec_free_context(&e);
+	CHECK(sent > 20);
+
+	/* a kapcsolat él (PING-re PONG), és a hang megérkezett – kérés nélkül viszont nem */
+	for (int w = 0; w < 3000; w += 20) {
+		hc_mutex_lock(&h.mx);
+		int blocks = h.audio_blocks;
+		hc_mutex_unlock(&h.mx);
+		if (request ? blocks >= 10 : w >= 1000)
+			break;
+		hc_sleep_ms(20);
+	}
+	hc_mutex_lock(&h.mx);
+	if (request) {
+		CHECK(h.audio_blocks >= 10);
+		CHECK(h.audio_rate == 48000 && h.audio_channels == 1);
+		CHECK(h.audio_frames >= 10 * 1024);
+		CHECK(h.audio_peak > 0.3f && h.audio_peak < 0.7f); /* a 0,5-ös szinusz épségben jött át */
+	} else {
+		CHECK(h.audio_blocks == 0);
+	}
+	hc_mutex_unlock(&h.mx);
+	if (request)
+		CHECK(wait_log("Hang a telefonról: AAC", 1000));
+	struct hc_client_info info;
+	hc_client_get_info(c, &info);
+	CHECK(info.connected);
+	CHECK(p_send_json(&t, HC_MSG_BYE, "{\"code\":\"test\",\"message\":\"v\u00e9ge\"}"));
+	ptls_close(&t);
+	hc_client_destroy(c);
+}
+#endif
+
 int main(void)
 {
 	hc_mutex_init(&log_mx);
@@ -1074,6 +1203,12 @@ int main(void)
 	scenario_idle(&pc, &ph);
 	printf("11. a telefon foglalt (más program)...\n");
 	scenario_phone_busy(&pc, &ph);
+#ifdef HC_TEST_AUDIO
+	printf("12. hang kéréssel...\n");
+	scenario_audio(&pc, &ph, true);
+	printf("12b. hang kérés nélkül (régi gépes program)...\n");
+	scenario_audio(&pc, &ph, false);
+#endif
 
 	close(ph.lsock);
 	hc_identity_free(&ph.id);

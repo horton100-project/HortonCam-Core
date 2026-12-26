@@ -9,6 +9,9 @@
 #define HC_MSG_CONFIG_ACK 0x03
 #define HC_MSG_VIDEO_CONFIG 0x10
 #define HC_MSG_VIDEO_FRAME 0x11
+/* Hang (telefon-app 0.7+; csak ha a CONFIG-ban "audio": true): AAC AudioSpecificConfig, ill. 8 bájt pts (µs) + AAC keret */
+#define HC_MSG_AUDIO_CONFIG 0x20
+#define HC_MSG_AUDIO_FRAME 0x21
 #define HC_MSG_CONTROL 0x30
 #define HC_MSG_STATUS 0x31
 #define HC_MSG_PING 0x40

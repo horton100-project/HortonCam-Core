@@ -91,7 +91,7 @@ if(WIN32)
 else()
   target_sources(hortoncam-core PRIVATE src/platform/hc-platform-posix.c)
   find_package(Threads REQUIRED)
-  target_link_libraries(hortoncam-core PUBLIC Threads::Threads)
+  target_link_libraries(hortoncam-core PUBLIC Threads::Threads m)
   # Kulcstár: Linuxon Secret Service (libsecret, futásidőben betöltve), macOS: Keychain – később
   if(APPLE)
     target_sources(hortoncam-core PRIVATE src/platform/hc-keyring-none.c)
